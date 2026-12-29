@@ -13,6 +13,9 @@ from models import Paper
 from config import Config
 
 
+_CROSSREF_HEADERS = {"User-Agent": "SearchPapersApp/1.0"}
+
+
 class SearchSource(ABC):
     """搜索源抽象基类"""
 
@@ -180,11 +183,8 @@ class CrossRefSource(SearchSource):
             "sort": "relevance",
             "order": "desc",
         }
-        headers = {
-            "User-Agent": "SearchPapersApp/1.0 (mailto:user@example.com)",
-        }
         async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.get(self.API_BASE, params=params, headers=headers)
+            resp = await client.get(self.API_BASE, params=params, headers=_CROSSREF_HEADERS)
             resp.raise_for_status()
 
         data = resp.json()
