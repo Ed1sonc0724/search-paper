@@ -2,6 +2,11 @@
 学术论文搜索源 - arXiv, CrossRef, Scopus
 """
 import asyncio
+import math
+import time
+import weakref
+from email.utils import parsedate_to_datetime
+from urllib.parse import quote
 import re
 import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
@@ -14,6 +19,133 @@ from config import Config
 
 
 _CROSSREF_HEADERS = {"User-Agent": "SearchPapersApp/1.0"}
+# Crossref public pool: DOI lookups 5/s, list queries 1/s, concurrency 1.
+# Leave a margin rather than sending a burst at the documented limit.
+_CROSSREF_LOOKUP_GAP = 0.25
+_CROSSREF_QUERY_GAP = 1.1
+_CROSSREF_ATTEMPTS = 3
+_CROSSREF_BACKOFF = 1.0
+_CROSSREF_MAX_WAIT = 30.0
+_CROSSREF_RETRYABLE = {429, 500, 502, 503, 504}
+
+
+class _CrossrefGate:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.next_start = 0.0
+        self.consecutive_throttles = 0
+
+
+# A gate per event loop avoids reusing an asyncio lock across CLI/test loops.
+_crossref_gates: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _crossref_gate():
+    loop = asyncio.get_running_loop()
+    gate = _crossref_gates.get(loop)
+    if gate is None:
+        gate = _CrossrefGate()
+        _crossref_gates[loop] = gate
+    return loop, gate
+
+
+def _retry_after_seconds(value: Optional[str]) -> Optional[float]:
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            seconds = parsedate_to_datetime(value).timestamp() - time.time()
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+def _crossref_header_gap(response: httpx.Response) -> float:
+    """Respect a stricter server-advertised rate, if expressed in seconds."""
+    try:
+        limit = float(response.headers.get("x-rate-limit-limit", ""))
+        interval = response.headers.get("x-rate-limit-interval", "")
+        if not interval.endswith("s"):
+            return 0.0
+        seconds = float(interval[:-1])
+        if limit > 0 and seconds > 0 and math.isfinite(seconds / limit):
+            return 1.05 * seconds / limit
+    except ValueError:
+        pass
+    return 0.0
+
+
+async def _crossref_get_message(url: str, *, params=None, lookup: bool = True, timeout: float = 15) -> dict:
+    """Serialize and pace requests. Retry transient failures, never hide final errors."""
+    loop, gate = _crossref_gate()
+    gap = _CROSSREF_LOOKUP_GAP if lookup else _CROSSREF_QUERY_GAP
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        for attempt in range(_CROSSREF_ATTEMPTS):
+            async with gate.lock:
+                wait = max(0.0, gate.next_start - loop.time())
+                if wait > _CROSSREF_MAX_WAIT:
+                    raise RuntimeError("Crossref 暂时要求较长冷却时间，已跳过请求")
+                if wait:
+                    await asyncio.sleep(wait)
+                start = loop.time()
+                gate.next_start = start + gap
+                try:
+                    response = await client.get(url, params=params, headers=_CROSSREF_HEADERS)
+                except httpx.RequestError:
+                    if attempt == _CROSSREF_ATTEMPTS - 1:
+                        raise
+                    gate.next_start = max(gate.next_start, loop.time() + _CROSSREF_BACKOFF * 2**attempt)
+                    continue
+
+                gate.next_start = max(gate.next_start, start + _crossref_header_gap(response))
+                if response.status_code == 403:
+                    # Crossref documents 403 as a possible access block. Do not
+                    # keep sending queued requests against a blocked pool.
+                    gate.next_start = max(gate.next_start, loop.time() + 60.0)
+                    response.raise_for_status()
+                if response.status_code in _CROSSREF_RETRYABLE:
+                    retry_after = _retry_after_seconds(response.headers.get("Retry-After"))
+                    exponent = attempt
+                    if response.status_code == 429:
+                        gate.consecutive_throttles += 1
+                        exponent = max(exponent, min(gate.consecutive_throttles - 1, 6))
+                    delay = max(_CROSSREF_BACKOFF * 2**exponent, retry_after or 0.0)
+                    gate.next_start = max(gate.next_start, loop.time() + delay)
+                    if attempt == _CROSSREF_ATTEMPTS - 1 or delay > _CROSSREF_MAX_WAIT:
+                        response.raise_for_status()
+                    continue
+
+                response.raise_for_status()
+                gate.consecutive_throttles = 0
+                message = response.json().get("message")
+                if not isinstance(message, dict):
+                    raise ValueError("Crossref 返回缺少有效 message 字段")
+                return message
+    raise RuntimeError("Crossref 请求重试已耗尽")
+
+
+def _normalize_doi(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    value = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", value.strip(), flags=re.I)
+    return value.strip().lower() if value.lower().startswith("10.") and "/" in value else ""
+
+
+def _crossref_doi_url(doi: str) -> str:
+    normalized = _normalize_doi(doi)
+    if not normalized:
+        raise ValueError("无效 DOI")
+    return "https://api.crossref.org/works/" + quote(normalized, safe="/")
+
+
+def _report_crossref_failure(operation: str, doi: str, error: Exception) -> None:
+    if isinstance(error, httpx.HTTPStatusError):
+        detail = f"HTTP {error.response.status_code}"
+    else:
+        detail = f"{type(error).__name__}: {error}"
+    print(f"  ⚠ CrossRef {operation}失败 ({doi}): {detail}；保留已获取的部分结果")
 
 
 class SearchSource(ABC):
@@ -183,110 +315,17 @@ class CrossRefSource(SearchSource):
             "sort": "relevance",
             "order": "desc",
         }
-        async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.get(self.API_BASE, params=params, headers=_CROSSREF_HEADERS)
-            resp.raise_for_status()
-
-        data = resp.json()
+        message = await _crossref_get_message(self.API_BASE, params=params, lookup=False)
+        items = message.get("items")
+        if not isinstance(items, list):
+            raise ValueError("Crossref items 字段不是列表")
         papers = []
-        for item in data.get("message", {}).get("items", []):
-            # 标题
-            titles = item.get("title", [])
-            title = titles[0] if titles else ""
-            # 去除 HTML 标签
-            title = re.sub(r"<[^>]+>", "", title)
-
-            # 作者 + 机构
-            authors = []
-            affiliations = []
-
-            # CrossRef 作者可能在 author / editor / contributor 字段
-            author_list = item.get("author") or item.get("editor") or item.get("contributor") or []
-            for a in author_list:
-                given = a.get("given", "")
-                family = a.get("family", "")
-                if given or family:
-                    authors.append(" ".join(p for p in [given, family] if p))
-                else:
-                    name = a.get("name", "")
-                    if name and name.strip():
-                        authors.append(name.strip())
-                for aff in a.get("affiliation", []):
-                    aff_name = aff.get("name", "") if isinstance(aff, dict) else str(aff)
-                    if aff_name and aff_name.strip():
-                        affiliations.append(aff_name.strip())
-
-            # 摘要
-            abstract = item.get("abstract", "")
-            abstract = re.sub(r"<[^>]+>", "", abstract)
-
-            # 年份 — 依次尝试多个日期字段
-            year = None
-            for date_field in ("published-print", "published-online", "issued", "created"):
-                date_info = item.get(date_field)
-                if not date_info:
-                    continue
-                # date-parts 格式: [[2024, 3, 15]]
-                if "date-parts" in date_info:
-                    parts = date_info["date-parts"]
-                    if parts and parts[0] and parts[0][0]:
-                        year = int(parts[0][0])
-                        break
-                # 也可能直接是字符串 "2024-03-15"
-                elif isinstance(date_info, str) and len(date_info) >= 4:
-                    try:
-                        year = int(date_info[:4])
-                        break
-                    except ValueError:
-                        continue
-
-            doi = item.get("DOI", "")
-            url = item.get("URL", "")
-
-            # 期刊/会议名：container-title → publisher → institution → event
-            venue_list = item.get("container-title", [])
-            venue = venue_list[0] if venue_list else ""
-            if not venue:
-                venue = item.get("publisher", "")
-            if not venue:
-                # institution 可能是对象数组 [{name: "..."}]
-                inst = item.get("institution", [])
-                if isinstance(inst, list) and inst:
-                    venue = inst[0].get("name", "") if isinstance(inst[0], dict) else str(inst[0])
-            if not venue:
-                event = item.get("event") or {}
-                venue = event.get("name", "") if isinstance(event, dict) else ""
-            if not venue:
-                venue = item.get("series-title", [""])[0] or ""
-
-            citation_count = item.get("is-referenced-by-count")
-
-            # PDF + 图形摘要（Graphical Abstract）
-            pdf_url = ""
-            ga_url = ""
-            for link_item in item.get("link", []):
-                ct = link_item.get("content-type", "")
-                link_url = link_item.get("URL", "")
-                if "pdf" in ct:
-                    pdf_url = link_url
-                elif "image" in ct and not ga_url:
-                    # CrossRef 的图形摘要通常是 image/gif 或 image/png
-                    ga_url = link_url
-
-            papers.append(Paper(
-                title=title,
-                authors=authors,
-                abstract=abstract,
-                year=year,
-                source="CrossRef",
-                url=url,
-                doi=doi,
-                citation_count=citation_count,
-                venue=venue,
-                pdf_url=pdf_url,
-                graphical_abstract=ga_url,
-                affiliations=affiliations,
-            ))
+        for item in items:
+            try:
+                papers.append(_crossref_parse_paper(item))
+            except (ValueError, TypeError, AttributeError) as error:
+                doi = item.get("DOI", "unknown") if isinstance(item, dict) else "unknown"
+                _report_crossref_failure("搜索记录解析", str(doi), error)
         return papers
 
 
@@ -307,6 +346,7 @@ class ScopusSource(SearchSource):
 
     async def search(self, query: str, max_results: int = 10) -> list[Paper]:
         if not self.api_key:
+            print("  ℹ Scopus 未配置 API Key，已跳过此数据源")
             return []
 
         headers = {
@@ -675,102 +715,110 @@ def normalize_paper_urls(all_results: dict[str, list[Paper]]) -> dict[str, list[
 
 
 async def fetch_references_by_doi(doi: str) -> list[str]:
-    """通过 DOI 从 CrossRef 获取该论文引用文献的 DOI 列表"""
-    url = f"https://api.crossref.org/works/{doi}"
+    """通过 DOI 获取该论文引用文献的 DOI 列表，失败时提示部分结果。"""
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.get(url, headers=_CROSSREF_HEADERS)
-            if resp.status_code != 200:
-                return []
-        data = resp.json()
-        refs = data.get("message", {}).get("reference", [])
-        return [r["DOI"] for r in refs if "DOI" in r]
-    except Exception:
+        item = await _crossref_get_message(_crossref_doi_url(doi))
+        refs = item.get("reference") or []
+        if not isinstance(refs, list):
+            raise ValueError("Crossref reference 字段不是列表")
+        return list(dict.fromkeys(
+            normalized for ref in refs if isinstance(ref, dict)
+            if (normalized := _normalize_doi(ref.get("DOI")))
+        ))
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError, RuntimeError, ImportError) as error:
+        _report_crossref_failure("引用查询", doi, error)
         return []
+
+
+def _crossref_author_fields(item: dict) -> tuple[list[str], list[str]]:
+    authors, affiliations = [], []
+    author_list = item.get("author") or item.get("editor") or item.get("contributor") or []
+    for author in author_list:
+        if not isinstance(author, dict):
+            continue
+        name = " ".join(str(author.get(k) or "").strip() for k in ("given", "family")).strip()
+        name = name or str(author.get("name") or "").strip()
+        if name:
+            authors.append(name)
+        for aff in author.get("affiliation") or []:
+            aff_name = str((aff.get("name") if isinstance(aff, dict) else aff) or "").strip()
+            if aff_name and aff_name not in affiliations:
+                affiliations.append(aff_name)
+    return authors, affiliations
+
+
+def _crossref_parse_paper(item, fallback_doi: str = "") -> Paper:
+    if not isinstance(item, dict):
+        raise ValueError("记录不是对象")
+    titles = item.get("title") or []
+    title = re.sub(r"<[^>]+>", "", str(titles[0] or "") if isinstance(titles, list) and titles else "").strip()
+    if not title:
+        raise ValueError("记录无标题")
+    authors, affiliations = _crossref_author_fields(item)
+    abstract = re.sub(r"<[^>]+>", "", str(item.get("abstract") or ""))
+    year = None
+    for date_field in ("published-print", "published-online", "issued", "created"):
+        date_info = item.get(date_field)
+        try:
+            if isinstance(date_info, dict):
+                year = int(date_info["date-parts"][0][0])
+            elif isinstance(date_info, str):
+                year = int(date_info[:4])
+            if year:
+                break
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+
+    venue_list = item.get("container-title") or []
+    venue = venue_list[0] if isinstance(venue_list, list) and venue_list else ""
+    venue = venue or item.get("publisher") or ""
+    if not venue:
+        institutions = item.get("institution") or []
+        if isinstance(institutions, list) and institutions:
+            first = institutions[0]
+            venue = first.get("name") if isinstance(first, dict) else first
+    if not venue:
+        event = item.get("event") or {}
+        venue = event.get("name") if isinstance(event, dict) else ""
+    if not venue:
+        series = item.get("series-title") or []
+        venue = series[0] if isinstance(series, list) and series else ""
+
+    pdf_url = ""
+    ga_url = ""
+    for link_item in item.get("link") or []:
+        if not isinstance(link_item, dict):
+            continue
+        ct = str(link_item.get("content-type") or "")
+        link_url = str(link_item.get("URL") or "")
+        if "pdf" in ct:
+            pdf_url = link_url
+        elif "image" in ct and not ga_url:
+            ga_url = link_url
+    citation_count = item.get("is-referenced-by-count")
+    try:
+        citation_count = int(citation_count) if citation_count is not None else None
+    except (ValueError, TypeError):
+        citation_count = None
+
+    return Paper(
+        title=title, authors=authors, abstract=abstract, year=year,
+        source="CrossRef", url=str(item.get("URL") or ""),
+        doi=_normalize_doi(item.get("DOI")) or _normalize_doi(fallback_doi),
+        citation_count=citation_count, venue=str(venue or ""),
+        pdf_url=pdf_url, graphical_abstract=ga_url, affiliations=affiliations,
+    )
 
 
 async def fetch_paper_by_doi(doi: str) -> Optional[Paper]:
     """通过 DOI 从 CrossRef 获取单篇论文信息"""
-    url = f"https://api.crossref.org/works/{doi}"
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.get(url, headers=_CROSSREF_HEADERS)
-            if resp.status_code != 200:
-                return None
-        item = resp.json().get("message", {})
-
-        # 解析论文信息（同 CrossRefSource 逻辑）
-        titles = item.get("title", [])
-        title = titles[0] if titles else ""
-        title = re.sub(r"<[^>]+>", "", title)
-        if not title:
-            return None
-
-        authors = []
-        affiliations = []
-        for a in item.get("author", []):
-            name_parts = [a.get("given", ""), a.get("family", "")]
-            name = " ".join(p for p in name_parts if p)
-            if name:
-                authors.append(name)
-            for aff in a.get("affiliation", []):
-                aff_name = aff.get("name", "") if isinstance(aff, dict) else str(aff)
-                if aff_name and aff_name.strip() and aff_name.strip() not in affiliations:
-                    affiliations.append(aff_name.strip())
-
-        abstract = re.sub(r"<[^>]+>", "", item.get("abstract", ""))
-
-        year = None
-        for date_field in ("published-print", "published-online"):
-            date_info = item.get(date_field)
-            if date_info and "date-parts" in date_info:
-                parts = date_info["date-parts"]
-                if parts and parts[0] and parts[0][0]:
-                    year = int(parts[0][0])
-                    break
-
-        url_val = item.get("URL", "")
-        venue_list = item.get("container-title", [])
-        venue = venue_list[0] if venue_list else ""
-        if not venue:
-            venue = item.get("publisher", "")
-        if not venue:
-            inst = item.get("institution", [])
-            if isinstance(inst, list) and inst:
-                venue = inst[0].get("name", "") if isinstance(inst[0], dict) else str(inst[0])
-        if not venue:
-            event = item.get("event") or {}
-            venue = event.get("name", "") if isinstance(event, dict) else ""
-        if not venue:
-            venue = item.get("series-title", [""])[0] or ""
-        citation_count = item.get("is-referenced-by-count")
-
-        pdf_url = ""
-        ga_url = ""
-        for link_item in item.get("link", []):
-            ct = link_item.get("content-type", "")
-            link_url = link_item.get("URL", "")
-            if "pdf" in ct:
-                pdf_url = link_url
-            elif "image" in ct and not ga_url:
-                ga_url = link_url
-
-        return Paper(
-            title=title,
-            authors=authors,
-            abstract=abstract,
-            year=year,
-            source="CrossRef",
-            url=url_val,
-            doi=item.get("DOI", doi),
-            citation_count=citation_count,
-            venue=venue,
-            pdf_url=pdf_url,
-            graphical_abstract=ga_url,
-            affiliations=affiliations,
-        )
-    except Exception:
+        item = await _crossref_get_message(_crossref_doi_url(doi))
+        return _crossref_parse_paper(item, fallback_doi=doi)
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError, RuntimeError, ImportError) as error:
+        _report_crossref_failure("论文详情", doi, error)
         return None
+
 
 async def search_all_sources(
     query: str,
@@ -806,6 +854,8 @@ async def search_all_sources(
     for t in pending:
         t.cancel()
         print(f"  ⚠ {task_map[t]}: 超时取消")
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
     results = {}
     for t in done:
         try:
@@ -849,14 +899,15 @@ async def deep_search(
         added = []
         for p in papers:
             title_key = p.title.lower().strip()
+            doi_key = _normalize_doi(p.doi)
+            if doi_key and doi_key in seen_dois:
+                continue
             if title_key in seen_titles:
                 continue
             seen_titles.add(title_key)
-            if p.doi:
-                doi_key = p.doi.lower()
-                if doi_key in seen_dois:
-                    continue
+            if doi_key:
                 seen_dois.add(doi_key)
+                p.doi = doi_key
             p.depth = current_depth
             all_results.setdefault(source_key, []).append(p)
             added.append(p)
@@ -868,25 +919,14 @@ async def deep_search(
 
     results = await search_all_sources(query, config, sources)
     current_level_papers: list[Paper] = []
-    for source_name, papers in results.items():
+    for source_name, papers in sorted(results.items()):
         added = _dedup_and_add(papers, source_name, 1)
         current_level_papers.extend(added)
 
     if depth == 1:
         return all_results
 
-    # ── 第 2 层及以后：通过引用文献深入 ──
-    semaphore = asyncio.Semaphore(5)  # 并发控制，避免触发 API 限流
-
-    async def _fetch_refs_limited(doi: str) -> list[str]:
-        async with semaphore:
-            await asyncio.sleep(0.1)  # 小延迟，友好访问
-            return await fetch_references_by_doi(doi)
-
-    async def _fetch_paper_limited(doi: str) -> Optional[Paper]:
-        async with semaphore:
-            await asyncio.sleep(0.1)
-            return await fetch_paper_by_doi(doi)
+    # 所有 Crossref 请求在共享 gate 内限速和串行化。
 
     for d in range(2, depth + 1):
         if not current_level_papers:
@@ -898,15 +938,18 @@ async def deep_search(
         # 收集有 DOI 的论文（去重）
         doi_map: dict[str, str] = {}
         for p in current_level_papers:
-            if p.doi:
-                doi_map.setdefault(p.doi.lower(), p.doi)
+            doi_key = _normalize_doi(p.doi)
+            if doi_key:
+                doi_map.setdefault(doi_key, doi_key)
         dois_to_fetch = list(doi_map.values())[:20]  # 最多处理 20 篇论文的引用
-
+        if len(doi_map) > len(dois_to_fetch):
+            print(f"  ℹ 深度{d}: 仅追踪前 {len(dois_to_fetch)}/{len(doi_map)} 篇有 DOI 的论文")
         if not dois_to_fetch:
+            print(f"  ℹ 深度{d}: 上一层无可追踪 DOI")
             break
 
         # 批量获取引用文献的 DOI 列表
-        ref_results = await asyncio.gather(*[_fetch_refs_limited(doi) for doi in dois_to_fetch])
+        ref_results = await asyncio.gather(*[fetch_references_by_doi(doi) for doi in dois_to_fetch])
         ref_dois_all: list[str] = []
         for refs in ref_results:
             ref_dois_all.extend(refs)
@@ -922,13 +965,15 @@ async def deep_search(
 
         # 限制数量
         max_refs = config.max_results_per_source * 3
+        if len(new_dois) > max_refs:
+            print(f"  ℹ 深度{d}: 仅获取前 {max_refs}/{len(new_dois)} 篇新引用文献")
         new_dois = new_dois[:max_refs]
 
         if not new_dois:
             break
 
         # 批量获取论文详细信息
-        paper_results = await asyncio.gather(*[_fetch_paper_limited(doi) for doi in new_dois])
+        paper_results = await asyncio.gather(*[fetch_paper_by_doi(doi) for doi in new_dois])
         new_papers = [p for p in paper_results if p is not None]
 
         source_key = f"引用文献 (深度{d})"
@@ -1098,36 +1143,13 @@ async def _fetch_s2_data(title: str, doi: str = "") -> dict:
 
 async def _fetch_crossref_detail(doi: str) -> dict:
     """通过 CrossRef /works/{doi} 获取作者和机构（比搜索结果更详细）"""
-    url = f"https://api.crossref.org/works/{doi}"
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            resp = await client.get(url, headers={"User-Agent": "SearchPapersApp/1.0"})
-            if resp.status_code != 200:
-                return {}
-        item = resp.json().get("message", {})
+        item = await _crossref_get_message(_crossref_doi_url(doi))
         if not item:
             return {}
 
-        # 作者
-        authors = []
-        affiliations = []
-        author_list = item.get("author") or item.get("editor") or item.get("contributor") or []
-        for a in author_list:
-            name_parts = [a.get("given", ""), a.get("family", "")]
-            name = " ".join(p for p in name_parts if p)
-            if not name:
-                name = a.get("name", "").strip()
-            if name:
-                authors.append(name)
-            for aff in a.get("affiliation", []):
-                aff_name = aff.get("name", "") if isinstance(aff, dict) else str(aff)
-                if aff_name and aff_name.strip() and aff_name.strip() not in affiliations:
-                    affiliations.append(aff_name.strip())
-
-        return {
-            "authors": authors,
-            "affiliations": affiliations,
-        }
+        authors, affiliations = _crossref_author_fields(item)
+        return {"authors": authors, "affiliations": affiliations}
     except Exception:
         return {}
 
